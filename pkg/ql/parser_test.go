@@ -3,7 +3,6 @@ package ql
 import (
 	"testing"
 
-	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,27 +24,33 @@ func TestParser_Basic(t *testing.T) {
 	require.NoError(t, err)
 
 	expected := &Operation{
-		LeftNode: &Expression{
-			Field:      &completedField,
-			Comparator: "=",
-			Value:      true,
-			Literal:    "true",
+		LeftNode: &Operation{
+			LeftNode: &Expression{
+				Field:      &completedField,
+				Comparator: "=",
+				Value:      true,
+				Literal:    "true",
+			},
+			Gate: "AND",
+			RightNode: &Expression{
+				Field:      &dueTimeField,
+				Comparator: "<=",
+				Value:      "now",
+				Literal:    "now",
+			},
 		},
-		Gate: "AND",
+		Gate: "OR",
 		RightNode: &Expression{
 			Field:      &dueTimeField,
-			Comparator: "<=",
-			Value:      "now",
-			Literal:    "now",
+			Comparator: ">=",
+			Value:      "startOfWeek",
+			Literal:    "startOfWeek",
 		},
 	}
 
-	spew.Dump(res)
+	require.Equal(t, true, res.(*Operation).LeftNode.(*Operation).LeftNode.(*Expression).Value)
 
-	require.Equal(t, res.(*Operation).LeftNode.(*Expression).Value, true)
-
-	if !assert.EqualValues(t, expected, res) {
-		spew.Dump(expected)
-		spew.Dump(res)
-	}
+	// FieldSpec contains a TypeResolver func which cannot be compared using
+	// reflection so compare the string representation instead.
+	assert.Equal(t, expected.String(), res.String())
 }

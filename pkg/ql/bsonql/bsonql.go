@@ -2,7 +2,6 @@ package bsonql
 
 import (
 	"fmt"
-	"log"
 
 	"github.com/tierklinik-dobersberg/apis/pkg/ql"
 	"go.mongodb.org/mongo-driver/bson"
@@ -51,6 +50,8 @@ func (b *BSONQL) convertExpression(exp *ql.Expression) (bson.M, error) {
 		op = "$lt"
 	case "<=":
 		op = "$lte"
+	default:
+		return nil, fmt.Errorf("field %q: unsupported comparator %q", exp.Field.Name, exp.Comparator)
 	}
 
 	// if we have a == nil or != nil we convert that to
@@ -61,6 +62,8 @@ func (b *BSONQL) convertExpression(exp *ql.Expression) (bson.M, error) {
 			value = false
 		case "$ne":
 			value = true
+		default:
+			return nil, fmt.Errorf("field %q: comparator %q cannot be used with a null value", exp.Field.Name, exp.Comparator)
 		}
 
 		op = "$exists"
@@ -88,16 +91,16 @@ func (b *BSONQL) convertOperation(op *ql.Operation) (bson.M, error) {
 		bsonOp = "$or"
 	}
 
+	// errors are returned to the caller with enough context instead of
+	// being logged here.
 	left, err := b.convertNode(op.LeftNode)
 	if err != nil {
-		log.Printf("error on left-node: %v (%s)", op.LeftNode, op.String())
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", op.LeftNode, err)
 	}
 
 	right, err := b.convertNode(op.RightNode)
 	if err != nil {
-		log.Printf("error on right-node: %v (%s)", op.RightNode, op.String())
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", op.RightNode, err)
 	}
 
 	return bson.M{

@@ -123,11 +123,69 @@ func TestWithMongo(t *testing.T) {
 	var result []Doc
 	require.NoError(t, findRes.All(ctx, &result))
 
-	require.Equal(t, []Doc{}, result)
+	require.ElementsMatch(t, []Doc{
+		{Name: "foo", A: "bar", I: 10},
+		{Name: "foo", A: "bar"},
+		{Name: "foo", I: 10},
+	}, result)
 }
 
 type Doc struct {
 	Name string `bson:"name"`
 	A    string `bson:"a"`
 	I    int    `bson:"i"`
+}
+
+func TestBSONQL_Conversion(t *testing.T) {
+	q := &BSONQL{
+		Schema: ql.FieldList{
+			ql.FieldSpec{Name: "name", Data: map[string]any{BSONFieldName: "profile.name"}},
+			ql.FieldSpec{Name: "age", TypeResolver: ql.NullableType(ql.IntType())},
+		},
+	}
+
+	cases := map[string]bson.M{
+		"name != foo": {"profile.name": bson.M{"$ne": "foo"}},
+		"age > 10":    {"age": bson.M{"$gt": int64(10)}},
+		"age < 10":    {"age": bson.M{"$lt": int64(10)}},
+		"age >= 10":   {"age": bson.M{"$gte": int64(10)}},
+		"age = null":  {"age": bson.M{"$exists": false}},
+		"age != null": {"age": bson.M{"$exists": true}},
+		"name = a OR (name = b AND age = 1)": {"$or": bson.A{
+			bson.M{"profile.name": bson.M{"$eq": "a"}},
+			bson.M{"$and": bson.A{
+				bson.M{"profile.name": bson.M{"$eq": "b"}},
+				bson.M{"age": bson.M{"$eq": int64(1)}},
+			}},
+		}},
+	}
+
+	for query, expected := range cases {
+		t.Run(query, func(t *testing.T) {
+			res, err := q.Parse(query)
+			require.NoError(t, err)
+			require.Equal(t, expected, res)
+		})
+	}
+}
+
+func TestBSONQL_Errors(t *testing.T) {
+	q := &BSONQL{
+		Schema: ql.FieldList{
+			ql.FieldSpec{Name: "name"},
+			ql.FieldSpec{Name: "age", TypeResolver: ql.NullableType(ql.IntType())},
+		},
+	}
+
+	for _, query := range []string{
+		"name % foo",
+		"age > null",
+		"name = a AND age <= nil",
+		"name = a AND",
+	} {
+		t.Run(query, func(t *testing.T) {
+			_, err := q.Parse(query)
+			require.Error(t, err)
+		})
+	}
 }

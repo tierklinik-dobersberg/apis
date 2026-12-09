@@ -18,7 +18,12 @@ func AddValueProviders(col *mongo.Collection, fields ql.FieldList) {
 		}
 
 		spec.ValueProvider = ql.ValueProviderFunc(func(ctx context.Context, prefix string) ([]string, error) {
-			values, err := col.Distinct(ctx, spec.Name, bson.M{})
+			fieldName := spec.Name
+			if n, ok := spec.Data[BSONFieldName].(string); ok {
+				fieldName = n
+			}
+
+			values, err := col.Distinct(ctx, fieldName, bson.M{})
 			if err != nil {
 				return nil, err
 			}

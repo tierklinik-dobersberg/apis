@@ -7,7 +7,16 @@ import (
 )
 
 // Parser represents a parser, including a scanner and the underlying raw input.
-// It also contains a small buffer to allow for two unscans.
+//
+// The grammar understood by the parser is:
+//
+//	query      := term ( gate term )*
+//	term       := "(" query ")" | expression
+//	expression := field comparator value
+//	gate       := "AND" | "OR"
+//
+// Gates do not have a precedence and are evaluated from left to right, i.e.
+// "a = 1 AND b = 2 OR c = 3" is parsed as "(a = 1 AND b = 2) OR c = 3".
 type Parser struct {
 	s   *Lexer
 	raw string
@@ -26,181 +35,153 @@ func NewParser(s string, spec FieldProvider) *Parser {
 }
 
 // Parse takes the raw string and returns the root node of the AST.
+// The returned node is either an *Expression or an *Operation with both,
+// LeftNode and RightNode, set.
 func (p *Parser) Parse() (Node, error) {
-	operation, err := p.parseOperation()
+	node, err := p.parseQuery(0)
 	if err != nil {
 		return nil, err
 	}
-	// Try to peel like an onion.
-	gate := operation.(*Operation).Gate
-	if gate != "" && operation.(*Operation).RightNode == nil {
-		return nil, errors.New("found open gate")
+
+	if tok, lit := p.scanIgnoreWhitespace(); tok != EOF {
+		return nil, fmt.Errorf("unexpected token %s", describeToken(tok, lit))
 	}
-	for gate == "" {
-		operation = operation.(*Operation).LeftNode
-		if operation == nil {
-			return nil, errors.New("got nil operation")
-		}
-		if operation.Type() == EXPRESSION {
-			break
-		}
-		gate = operation.(*Operation).Gate
-	}
-	return operation, nil
+
+	return node, nil
 }
 
-func (p *Parser) parseOperation() (Node, error) {
-	op := &Operation{
-		LeftNode:  nil,
-		Gate:      "",
-		RightNode: nil,
+// parseQuery parses a sequence of terms joined by gates. depth is the current
+// bracket nesting level and is used to detect unbalanced brackets.
+func (p *Parser) parseQuery(depth int) (Node, error) {
+	left, err := p.parseTerm(depth)
+	if err != nil {
+		return nil, err
 	}
-	tok, lit := p.scanIgnoreWhitespace()
-	for tok != EOF {
-		switch {
-		// If we hit an open bracket then we parse the operation contained in the brackets.
-		case tok == OPEN_BRACKET:
-			node, err := p.parseOperation()
-			if err != nil {
-				return nil, err
-			}
-			// Assign the operation to left node if we haven't already.
-			if op.LeftNode == nil {
-				op.LeftNode = node
-				break
-			}
-			if op.Gate == "" {
-				return nil, errors.New("shouldn't find operation before Gate if left node already exists")
-			}
-			// Assign to right otherwise.
-			if op.RightNode == nil {
-				op.RightNode = node
-				tempOp := &Operation{
-					LeftNode:  op,
-					Gate:      "",
-					RightNode: nil,
-				}
-				op = tempOp
-			}
 
-		case tok == STRING:
-			if (op.LeftNode != nil && op.Gate == "") || (op.LeftNode != nil && op.RightNode != nil) {
-				return nil, errors.New("didn't expect an expression here")
+	for {
+		tok, lit := p.scanIgnoreWhitespace()
+
+		switch {
+		case tok == EOF:
+			if depth > 0 {
+				return nil, errors.New("missing closing bracket")
 			}
-			p.unscan(TokenInfo{
-				Token:   tok,
-				Literal: lit,
-			})
-			expr, err := p.parseExpression()
-			if err != nil {
-				return nil, err
-			}
-			if op.LeftNode == nil {
-				op.LeftNode = expr
-				break
-			}
-			if op.RightNode == nil {
-				op.RightNode = expr
-				tempOp := &Operation{
-					LeftNode:  op,
-					Gate:      "",
-					RightNode: nil,
-				}
-				op = tempOp
-				break
-			}
-			return nil, errors.New("parsed expression, left and right node shouldn't have both been populated")
+			p.unscan(TokenInfo{Token: tok, Literal: lit})
+			return left, nil
+
 		case tok == CLOSE_BRACKET:
-			if op.LeftNode == nil {
-				return nil, errors.New("can't close a bracket when we have parsed nothing for the left node")
+			if depth == 0 {
+				return nil, errors.New("unexpected closing bracket")
 			}
-			return op, nil
+			p.unscan(TokenInfo{Token: tok, Literal: lit})
+			return left, nil
+
 		case isTokenGate(tok):
-			if op.Gate != "" {
-				return nil, errors.New("already found a Gate")
+			right, err := p.parseTerm(depth)
+			if err != nil {
+				return nil, fmt.Errorf("after %s: %w", lit, err)
 			}
-			op.Gate = lit
+
+			left = &Operation{
+				LeftNode:  left,
+				Gate:      lit,
+				RightNode: right,
+			}
+
 		default:
-			return nil, fmt.Errorf("unexpected token %v", tok)
+			return nil, fmt.Errorf("expected AND or OR, got %s", describeToken(tok, lit))
 		}
-		tok, lit = p.scanIgnoreWhitespace()
 	}
-	return op, nil
 }
 
-func (p *Parser) parseExpression() (Node, error) {
-	exp := &Expression{
-		Field:      nil,
-		Comparator: "",
-		Literal:    "",
-	}
+// parseTerm parses either a bracketed query or a single expression.
+func (p *Parser) parseTerm(depth int) (Node, error) {
+	tok, lit := p.scanIgnoreWhitespace()
 
-	isValueEmpty := false
-	// This code relies on being Field -> Comparator -> Value in order.
-	tok, lit := p.scan()
-	for tok != EOF {
-		switch {
-		// Open bracket means we found an operation that needs parsing.
-		case tok == OPEN_BRACKET:
-			return p.parseOperation()
-		// Ignore whitespace unless we have completed the expression.
-		case tok == WS:
-			if exp.Field != nil && exp.Comparator != "" && (exp.Literal != "" || isValueEmpty) {
-				// Got to the end of the expression so quit
-				return exp, nil
-			}
-		// Looking for the Field name.
-		case exp.Field == nil:
-			if tok != STRING {
-				return exp, fmt.Errorf("expected Field, got %v", tok)
-			}
-
-			spec := p.schema.LookupField(lit)
-			if spec == nil {
-				return exp, fmt.Errorf("invalid or unsupported field name %q", lit)
-			}
-
-			exp.Field = spec
-
-		// Looking for the Comparator.
-		case exp.Comparator == "":
-			if !isTokenComparator(tok) {
-				return exp, fmt.Errorf("expected Comparator, got %v", tok)
-			}
-			exp.Comparator = lit
-		// Looking for the Value
-		case exp.Literal == "":
-			if tok != STRING {
-				// If we didn't have an empty string in the value field - return an error.
-				if isValueEmpty {
-					break
-				} else {
-					return exp, fmt.Errorf("expected Value, got %v", tok)
-				}
-			}
-			if lit == "" {
-				isValueEmpty = true
-			}
-			exp.Literal = lit
-			exp.Value = lit
-
-			if exp.Field.TypeResolver != nil {
-				var err error
-
-				exp.Value, err = exp.Field.TypeResolver.ResolveType(lit)
-				if err != nil {
-					exp.Value = nil
-					return exp, fmt.Errorf("invalid field type: %v", lit)
-				}
-			}
-
+	switch tok {
+	case OPEN_BRACKET:
+		node, err := p.parseQuery(depth + 1)
+		if err != nil {
+			return nil, err
 		}
-		tok, lit = p.scan()
+
+		if tok, lit := p.scanIgnoreWhitespace(); tok != CLOSE_BRACKET {
+			return nil, fmt.Errorf("expected closing bracket, got %s", describeToken(tok, lit))
+		}
+
+		return node, nil
+
+	case STRING:
+		p.unscan(TokenInfo{Token: tok, Literal: lit})
+		return p.parseExpression()
+
+	case EOF:
+		return nil, errors.New("unexpected end of query, expected expression")
+
+	default:
+		return nil, fmt.Errorf("expected expression, got %s", describeToken(tok, lit))
 	}
-	if exp.Field != nil && exp.Comparator == "" {
-		return exp, errors.New("found no comparator when expected")
+}
+
+// parseExpression parses a "field comparator value" expression.
+func (p *Parser) parseExpression() (Node, error) {
+	tok, lit := p.scanIgnoreWhitespace()
+	if tok != STRING {
+		return nil, fmt.Errorf("expected field, got %s", describeToken(tok, lit))
 	}
+
+	spec := p.schema.LookupField(lit)
+	if spec == nil {
+		return nil, fmt.Errorf("invalid or unsupported field name %q", lit)
+	}
+
+	exp := &Expression{
+		Field: spec,
+	}
+
+	tok, lit = p.scanIgnoreWhitespace()
+	if !isTokenComparator(tok) {
+		return nil, fmt.Errorf("expected comparator after field %q, got %s", spec.Name, describeToken(tok, lit))
+	}
+	exp.Comparator = lit
+
+	tok, lit = p.scanIgnoreWhitespace()
+	if tok != STRING {
+		return nil, fmt.Errorf("expected value for field %q, got %s", spec.Name, describeToken(tok, lit))
+	}
+
+	exp.Literal = lit
+	exp.Value = lit
+
+	if spec.TypeResolver != nil {
+		value, err := spec.TypeResolver.ResolveType(lit)
+		if err != nil {
+			return nil, fmt.Errorf("invalid value %q for field %q: %w", lit, spec.Name, err)
+		}
+
+		exp.Value = value
+	}
+
 	return exp, nil
+}
+
+func describeToken(tok Token, lit string) string {
+	switch tok {
+	case EOF:
+		return "end of query"
+	case STRING:
+		return fmt.Sprintf("%q", lit)
+	}
+
+	if lit != "" {
+		return fmt.Sprintf("%q", lit)
+	}
+
+	if name, ok := TokenLookup[tok]; ok {
+		return name
+	}
+
+	return fmt.Sprintf("token(%d)", tok)
 }
 
 // scan returns the next token from the underlying scanner.
@@ -215,14 +196,13 @@ func (p *Parser) scan() (tok Token, lit string) {
 
 	// Otherwise read the next token from the scanner.
 	tokenInf := p.s.Scan()
-	tok, lit = tokenInf.Token, tokenInf.Literal
-	return tok, lit
+	return tokenInf.Token, tokenInf.Literal
 }
 
 // scanIgnoreWhitespace scans the next non-whitespace token.
 func (p *Parser) scanIgnoreWhitespace() (tok Token, lit string) {
 	tok, lit = p.scan()
-	if tok == WS {
+	for tok == WS {
 		tok, lit = p.scan()
 	}
 	return tok, lit

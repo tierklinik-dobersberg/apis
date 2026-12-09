@@ -55,8 +55,12 @@ func (s *Lexer) Scan() TokenInfo {
 			// Don't unread, found a 2 length token
 			return TokenInfo{NOT_EQUAL, "!="}
 		}
-		s.unread()
-		return TokenInfo{EOF, ""}
+		if next != eof {
+			s.unread()
+		}
+		// a lone "!" is not a valid token. Return OTHER so the parser
+		// reports an error instead of silently truncating the query.
+		return TokenInfo{OTHER, string(ch)}
 	}
 
 	switch {
