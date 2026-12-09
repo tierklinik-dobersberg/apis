@@ -1,6 +1,8 @@
 package ql
 
 import (
+	"time"
+
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -107,4 +109,21 @@ func TestLexer_Tokens(t *testing.T) {
 		GREATER_THAN_EQUAL, LESS_THAN_EQUAL, LESS_THAN, GREATER_THAN, EQUAL, PERCENT,
 		OPEN_BRACKET, CLOSE_BRACKET, STRING, AND, OR, OTHER, STRING, EOF,
 	}, got)
+}
+
+func TestTimeKeywordTypeUsesLocation(t *testing.T) {
+	// pick a location that is far away from the local timezone of the test
+	// runner so the date may differ.
+	loc, err := time.LoadLocation("Pacific/Kiritimati")
+	require.NoError(t, err)
+
+	v, err := TimeStartKeywordType(loc).ResolveType("startOfDay")
+	require.NoError(t, err)
+
+	ts := v.(time.Time)
+	assert.Equal(t, loc, ts.Location())
+	assert.Equal(t, 0, ts.Hour())
+
+	y, m, d := time.Now().In(loc).Date()
+	assert.Equal(t, time.Date(y, m, d, 0, 0, 0, 0, loc), ts)
 }

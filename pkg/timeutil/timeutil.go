@@ -94,28 +94,26 @@ func EndOfDay(now time.Time) time.Time {
 	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, -1, now.Location())
 }
 
+// StartOfWeek returns the start of the ISO week (Monday 00:00) that contains
+// now, in the location of now.
 func StartOfWeek(now time.Time) time.Time {
-	weekday := time.Duration(now.Weekday())
-	if weekday == 0 {
-		weekday = 7
-	}
+	// days since monday: Mon=0 ... Sun=6
+	offset := (int(now.Weekday()) + 6) % 7
 
 	year, month, day := now.Date()
-	currentZeroDay := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
 
-	return currentZeroDay.Add(-1 * (weekday - 1) * 24 * time.Hour)
+	return time.Date(year, month, day-offset, 0, 0, 0, 0, now.Location())
 }
 
+// EndOfWeek returns the end of the ISO week (the last nanosecond of Sunday)
+// that contains now, in the location of now.
 func EndOfWeek(now time.Time) time.Time {
-	weekday := time.Duration(now.Weekday())
-	if weekday == 7 {
-		weekday = 0
-	}
+	// days until sunday: Mon=6 ... Sun=0
+	offset := (7 - int(now.Weekday())) % 7
 
 	year, month, day := now.Date()
-	currentZeroDay := time.Date(year, month, day+1, 0, 0, 0, -1, time.Local)
 
-	return currentZeroDay.Add((weekday - 1) * 24 * time.Hour)
+	return time.Date(year, month, day+offset+1, 0, 0, 0, -1, now.Location())
 }
 
 func StartOfMonth(now time.Time) time.Time {
@@ -127,7 +125,7 @@ func StartOfMonth(now time.Time) time.Time {
 func EndOfMonth(now time.Time) time.Time {
 	year, month, _ := now.Date()
 
-	return time.Date(year, month+1, 0, 0, 0, 0, -1, now.Location())
+	return time.Date(year, month+1, 1, 0, 0, 0, -1, now.Location())
 }
 
 func StartOfCalendar(now time.Time) time.Time {
@@ -153,22 +151,44 @@ func EndOfYear(now time.Time) time.Time {
 	return time.Date(now.Year()+1, time.January, 1, 0, 0, 0, -1, now.Location())
 }
 
+// AddDays adds the given number of calendar days to t keeping the wall clock
+// time (so a day across a DST change is not exactly 24 hours).
 func AddDays(t time.Time, days int) time.Time {
-	return t.Add(24 * time.Hour * time.Duration(days))
+	return t.AddDate(0, 0, days)
 }
 
+// AddWeeks adds the given number of calendar weeks to t keeping the wall
+// clock time.
 func AddWeeks(t time.Time, weeks int) time.Time {
-	return t.Add(7 * 24 * time.Hour * time.Duration(weeks))
+	return t.AddDate(0, 0, 7*weeks)
 }
 
+// AddMonths adds the given number of months to t. If the day of t does not
+// exist in the target month it is clamped to the last day of that month,
+// i.e. January 31st plus one month is February 28th (or 29th).
 func AddMonths(t time.Time, months int) time.Time {
 	year, month, day := t.Date()
 
-	return time.Date(year, month+time.Month(months), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	return clampedDate(year, month+time.Month(months), day, t)
 }
 
+// AddYears adds the given number of years to t. February 29th is clamped to
+// February 28th in non-leap years.
 func AddYears(t time.Time, years int) time.Time {
 	year, month, day := t.Date()
 
-	return time.Date(year+years, month, day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	return clampedDate(year+years, month, day, t)
+}
+
+func clampedDate(year int, month time.Month, day int, t time.Time) time.Time {
+	// normalize year and month first
+	first := time.Date(year, month, 1, 0, 0, 0, 0, t.Location())
+
+	// day 0 of the next month is the last day of this month
+	lastDay := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, t.Location()).Day()
+	if day > lastDay {
+		day = lastDay
+	}
+
+	return time.Date(first.Year(), first.Month(), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 }

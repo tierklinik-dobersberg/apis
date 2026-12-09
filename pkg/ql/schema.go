@@ -157,7 +157,7 @@ func TimeFormatType(format string) TypeResolver {
 
 func TimeStartKeywordType(loc *time.Location) TypeResolver {
 	return TypeResolverFunc(func(s string) (any, error) {
-		t, err := timeutil.ResolveTime(s, time.Now())
+		t, err := timeutil.ResolveTime(s, nowIn(loc))
 		if err == nil {
 			return t, nil
 		}
@@ -167,7 +167,7 @@ func TimeStartKeywordType(loc *time.Location) TypeResolver {
 
 func TimeEndKeywordType(loc *time.Location) TypeResolver {
 	return TypeResolverFunc(func(s string) (any, error) {
-		t, err := timeutil.ResolveTime(s, time.Now())
+		t, err := timeutil.ResolveTime(s, nowIn(loc))
 		if err == nil {
 			return t, nil
 		}
@@ -194,4 +194,14 @@ func NullableType(next TypeResolver) TypeResolver {
 
 		return s, nil
 	})
+}
+
+// nowIn returns the current time in loc so relative keywords like
+// "startOfDay" are resolved in the requested location.
+func nowIn(loc *time.Location) time.Time {
+	if loc == nil {
+		return time.Now()
+	}
+
+	return time.Now().In(loc)
 }
