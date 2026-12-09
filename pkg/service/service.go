@@ -121,6 +121,9 @@ func Configure[Database any, Config ServiceConfig[Database]](
 	publicMux.Handle("/", sharedMux)
 
 	cors := cfg.CORSConfig()
+	if cors == nil {
+		return nil, fmt.Errorf("CORSConfig() must not return nil")
+	}
 
 	publicServer, err := server.CreateWithOptions(
 		cfg.PublicAddress(),
@@ -134,7 +137,7 @@ func Configure[Database any, Config ServiceConfig[Database]](
 
 	adminServer, err := server.CreateWithOptions(
 		cfg.AdminAddress(),
-		wrapWithKey("admin", publicMux),
+		wrapWithKey("admin", adminMux),
 		server.WithCORS(*cors),
 		server.WithBaseContext(ctx),
 	)

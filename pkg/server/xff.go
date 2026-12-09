@@ -43,7 +43,7 @@ func getLocalAddresses() (map[string][]string, error) {
 	for _, iface := range ifaces {
 		addrs, err := iface.Addrs()
 		if err != nil {
-			slog.Error("failed to get IP addresses for interface", "error", iface.Name)
+			slog.Error("failed to get IP addresses for interface", "iface", iface.Name, "error", err)
 
 			continue
 		}
@@ -96,10 +96,10 @@ func WithTrustedProxies(networks []string) CreateOption {
 		var ipNets []*net.IPNet
 		var lock sync.RWMutex
 
+		// parseNetworks resolves the trusted networks. DNS lookups are
+		// performed without holding the lock so slow lookups do not block
+		// incoming requests.
 		parseNetworks := func() error {
-			lock.Lock()
-			defer lock.Unlock()
-
 			nets := make([]string, 0, len(networks))
 
 			for _, n := range networks {
@@ -129,9 +129,12 @@ func WithTrustedProxies(networks []string) CreateOption {
 
 				if ips, err := net.LookupIP(n); err == nil {
 					for _, ip := range ips {
-						netStr := fmt.Sprintf("%s/32", ip)
+						bits := 128
+						if ip.To4() != nil {
+							bits = 32
+						}
 
-						nets = append(nets, netStr)
+						nets = append(nets, fmt.Sprintf("%s/%d", ip, bits))
 					}
 
 					continue
@@ -145,15 +148,19 @@ func WithTrustedProxies(networks []string) CreateOption {
 				data.IndexSlice(nets, func(n string) string { return n }),
 			)
 
-			ipNets = make([]*net.IPNet, len(nets))
+			parsedNets := make([]*net.IPNet, len(nets))
 			for idx, n := range nets {
 				_, parsed, err := net.ParseCIDR(n)
 				if err != nil {
 					return fmt.Errorf("failed to parse %s: %w", n, err)
 				}
 
-				ipNets[idx] = parsed
+				parsedNets[idx] = parsed
 			}
+
+			lock.Lock()
+			ipNets = parsedNets
+			lock.Unlock()
 
 			return nil
 		}
@@ -190,44 +197,7 @@ func WithTrustedProxies(networks []string) CreateOption {
 		srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 
-			var realIP net.IP
-
-			if r.RemoteAddr != "" {
-				sip, _, err := net.SplitHostPort(r.RemoteAddr)
-				if err == nil {
-					ip := net.ParseIP(sip)
-					switch {
-					case ip == nil:
-						// there's nothing we can do here
-					case !isAllowed(ip):
-
-						// this seems to be the real client IP
-						realIP = ip
-
-					case isAllowed(ip):
-						if xffh := r.Header.Get("X-Forwarded-For"); xffh != "" {
-							for _, ip := range strings.Split(xffh, ",") {
-								ip = strings.TrimSpace(ip)
-
-								parsedIP := net.ParseIP(ip)
-								if parsedIP == nil {
-									continue
-								}
-
-								if isAllowed(parsedIP) {
-									continue
-								}
-
-								realIP = parsedIP
-
-								break
-							}
-						} else {
-							realIP = ip
-						}
-					}
-				}
-			}
+			realIP := realClientIP(r, isAllowed)
 
 			if realIP != nil {
 				l := log.L(ctx)
@@ -243,4 +213,56 @@ func WithTrustedProxies(networks []string) CreateOption {
 
 		return nil
 	}
+}
+
+// realClientIP determines the IP address of the client that sent r.
+// If the direct peer is a trusted proxy, the X-Forwarded-For chain is
+// walked from right to left (i.e. starting at the hop closest to us) and
+// the first address that is not a trusted proxy is returned. Entries left
+// of that address are controlled by the client and must not be trusted.
+// If all addresses in the chain are trusted, the left-most valid one is
+// returned.
+func realClientIP(r *http.Request, isTrusted func(net.IP) bool) net.IP {
+	if r.RemoteAddr == "" {
+		return nil
+	}
+
+	sip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return nil
+	}
+
+	peer := net.ParseIP(sip)
+	if peer == nil {
+		return nil
+	}
+
+	if !isTrusted(peer) {
+		// this seems to be the real client IP
+		return peer
+	}
+
+	// multiple X-Forwarded-For headers must be treated as a single,
+	// comma separated list (RFC 7230, section 3.2.2).
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		hops = append(hops, strings.Split(v, ",")...)
+	}
+
+	result := peer
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip := net.ParseIP(strings.TrimSpace(hops[i]))
+		if ip == nil {
+			// we cannot reason about anything left of an invalid entry.
+			break
+		}
+
+		result = ip
+
+		if !isTrusted(ip) {
+			break
+		}
+	}
+
+	return result
 }

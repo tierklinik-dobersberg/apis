@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	servertiming "github.com/mitchellh/go-server-timing"
@@ -20,10 +22,8 @@ type CreateOption func(srv *http.Server) error
 //
 // Deprecated: use CreateWithOptions instead.
 func Create(addr string, handler http.Handler, opts ...CreateOption) *http.Server {
-	srv, err := CreateWithOptions(addr, handler)
+	srv, err := CreateWithOptions(addr, handler, opts...)
 	if err != nil {
-		// This shouldn't happen as only CreateOption may return an error and there
-		// aren't any.
 		panic(fmt.Sprintf("failed to create server: %s", err))
 	}
 
@@ -60,18 +60,29 @@ type ServeAndShutdown interface {
 func Serve(ctx context.Context, servers ...ServeAndShutdown) error {
 	errgrp, ctx := errgroup.WithContext(ctx)
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
+
 		<-ctx.Done()
 
 		timeOutCtx, cancel := context.WithTimeout(
-			context.Background(),
+			context.WithoutCancel(ctx),
 			time.Minute,
 		)
 		defer cancel()
 
+		// shutdown all servers in parallel and wait for them to finish
+		// before the timeout context is cancelled.
+		var wg sync.WaitGroup
 		for _, s := range servers {
-			go s.Shutdown(timeOutCtx)
+			wg.Go(func() {
+				if err := s.Shutdown(timeOutCtx); err != nil {
+					slog.ErrorContext(timeOutCtx, "failed to gracefully shutdown server", "error", err)
+				}
+			})
 		}
+		wg.Wait()
 	}()
 
 	for idx := range servers {
@@ -87,9 +98,12 @@ func Serve(ctx context.Context, servers ...ServeAndShutdown) error {
 		})
 	}
 
-	if err := errgrp.Wait(); err != nil {
-		return err
-	}
+	err := errgrp.Wait()
 
-	return nil
+	// ListenAndServe returns as soon as Shutdown is called so wait for the
+	// graceful shutdown to complete. If all servers exited on their own,
+	// the errgroup context is already cancelled so this does not block.
+	<-shutdownDone
+
+	return err
 }

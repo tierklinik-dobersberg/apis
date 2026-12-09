@@ -9,7 +9,9 @@ type cfg struct {
 	MongoConfig
 }
 
-func Test() {
+// Example_configure only verifies that Configure compiles with a config
+// embedding BaseConfig and MongoConfig. It is not executed.
+func Example_configure() {
 
 	instance, _ := Configure(
 		wellknown.EventV1ServiceScope,

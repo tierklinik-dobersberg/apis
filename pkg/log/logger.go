@@ -3,7 +3,6 @@ package log
 import (
 	"context"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
@@ -20,7 +19,7 @@ func WithLogger(ctx context.Context, logger *slog.Logger) context.Context {
 func L(ctx context.Context) *slog.Logger {
 	l, _ := ctx.Value(loggerContextKey).(*slog.Logger)
 	if l == nil {
-		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+		return slog.Default()
 	}
 
 	return l
