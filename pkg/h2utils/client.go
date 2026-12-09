@@ -53,7 +53,8 @@ func WithTransportDiscovery(disc discovery.Discoverer, t http.RoundTripper) http
 		disc, err = consuldiscover.NewFromEnv()
 
 		if err != nil {
-			slog.Error("failed to get consul address", "error", err)
+			slog.Error("failed to get consul address, service discovery is disabled", "error", err)
+			disc = nil
 		}
 	}
 
@@ -147,7 +148,9 @@ func (dt *discoveryTransport) RoundTrip(req *http.Request) (*http.Response, erro
 
 			req = r
 		} else {
-			slog.Error("failed to discover service addresses", "host", host)
+			// not finding an instance is expected for hosts that are not
+			// managed by the service catalog so only log at debug level.
+			slog.Debug("failed to discover service addresses, using original host", "host", host, "error", err)
 		}
 	}
 

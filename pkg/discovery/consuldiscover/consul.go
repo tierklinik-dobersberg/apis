@@ -37,7 +37,13 @@ func NewFromEnv() (discovery.Discoverer, error) {
 		return &noopdiscover.NoOpDiscoverer{}, nil
 	}
 
-	return NewRegistery(addr)
+	reg, err := NewRegistery(addr)
+	if err != nil {
+		// do not return a typed nil pointer wrapped in a non-nil interface.
+		return nil, err
+	}
+
+	return reg, nil
 }
 
 // Register creates a service record in the registry

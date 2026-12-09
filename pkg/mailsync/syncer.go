@@ -156,7 +156,7 @@ func (sync *Syncer) poll() {
 		slog.InfoContext(ctx, "mailbox UID validity changed", slog.Any("old", sync.state.UIDValidity), slog.Any("new", cli.IMAP.Mailbox.UIDValidity))
 		// If UIDValidity changed we cannot continue to sync using the last retrieved
 		// UID as it might be invalid now. We MUST start from scratch and re-sync all mails.
-		sync.state.LastUIDFetched = 1
+		sync.state.LastUIDFetched = 0
 		sync.state.UIDValidity = cli.IMAP.Mailbox.UIDValidity
 
 		// TODO(ppacher): we should somehow notify the MessageHandler about
@@ -164,7 +164,8 @@ func (sync *Syncer) poll() {
 	}
 
 	seqset := new(imap.SeqSet)
-	seqset.AddRange(sync.state.LastUIDFetched, 0)
+	// UIDs start at 1 so fetch everything after the last processed UID.
+	seqset.AddRange(sync.state.LastUIDFetched+1, 0)
 
 	slog.InfoContext(ctx, "searching for new mails", slog.Any("seqset", seqset.String()))
 	mails, err := cli.FetchUIDs(ctx, seqset)
@@ -174,29 +175,52 @@ func (sync *Syncer) poll() {
 		return
 	}
 
+	count := sync.processMails(ctx, cli.IMAP.Mailbox.UIDValidity, mails)
+
+	slog.InfoContext(ctx, "new mail processed successfully", slog.Any("count", count))
+}
+
+// processMails passes all new mails received on mails to the message handler
+// and persists the sync state. The channel is always drained completely.
+func (sync *Syncer) processMails(ctx context.Context, uidValidity uint32, mails <-chan mailbox.Response) int {
+	sync.rw.Lock()
+	handler := sync.handler
+	sync.rw.Unlock()
+
 	var highestUID uint32
 	count := 0
 	for mail := range mails {
 		if mail.Err != nil {
-			slog.ErrorContext(ctx, "failed to fetch mail", slog.Any("error", err.Error()))
+			slog.ErrorContext(ctx, "failed to fetch mail", slog.Any("error", mail.Err.Error()))
 
 			continue
 		}
 
+		if mail.EMail == nil {
+			continue
+		}
+
+		// IMAP returns the last message for a "n:*" range even if n is
+		// greater than the highest UID so skip mails that have already been
+		// processed.
 		if mail.UID <= sync.state.LastUIDFetched {
-			// we've already processed this mail.
 			continue
 		}
 
-		sync.handler.HandleMail(ctx, mail.EMail)
+		if handler != nil {
+			handler.HandleMail(ctx, mail.EMail)
+		} else {
+			slog.WarnContext(ctx, "no message handler configured, ignoring mail", slog.Any("uid", mail.UID))
+		}
+
 		if mail.UID > highestUID {
 			highestUID = mail.UID
-			sync.updateState(ctx, cli.IMAP.Mailbox.UIDValidity, highestUID)
+			sync.updateState(ctx, uidValidity, highestUID)
 		}
 		count++
 	}
 
-	slog.InfoContext(ctx, "new mail processed successfully", slog.Any("count", count))
+	return count
 }
 
 func (sync *Syncer) updateState(ctx context.Context, uidvalidtity uint32, lastUID uint32) {

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bufbuild/connect-go"
 	"github.com/tierklinik-dobersberg/apis/pkg/data"
@@ -91,6 +92,9 @@ func NewIDMRoleResolver(cli idmv1connect.RoleServiceClient) RoleResolverFunc {
 	}
 }
 
+// roleResolveTimeout is the maximum time to wait for a role to be resolved.
+const roleResolveTimeout = 10 * time.Second
+
 func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver RoleResolverFunc, extractor ExtractorFunc) connect.UnaryInterceptorFunc {
 	if extractor == nil {
 		extractor = RemoteHeaderExtractor
@@ -121,7 +125,13 @@ func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver Ro
 			var role *idmv1.Role
 			err := timing.Track(ctx, "resolve-role-id", func() error {
 				var err error
-				role, err = roleResolver(context.Background(), roleId)
+				// the lookup is shared between concurrent requests so it must
+				// not be cancelled by a single caller but it must not block
+				// forever either.
+				resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), roleResolveTimeout)
+				defer cancel()
+
+				role, err = roleResolver(resolveCtx, roleId)
 
 				return err
 			})
@@ -152,6 +162,9 @@ func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver Ro
 	interceptor := func(next connect.UnaryFunc) connect.UnaryFunc {
 		return connect.UnaryFunc(func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
 			parts := strings.Split(req.Spec().Procedure, "/")
+			if len(parts) != 3 {
+				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("invalid procedure name %q", req.Spec().Procedure))
+			}
 
 			serviceDesc, methodDesc := getMethodDesc(registry, parts[1], parts[2])
 			if serviceDesc == nil || methodDesc == nil {
@@ -180,7 +193,9 @@ func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver Ro
 			serviceOptions, _ := proto.GetExtension(serviceDesc.Options(), commonv1.E_ServiceAuth).(*commonv1.ServiceAuthDecorator)
 			if serviceOptions != nil {
 				// first check if the user has the specified role ID assigned.
-				usr.Admin = data.ElemInBothSlices(serviceOptions.AdminRoles, usr.RoleIDs)
+				// Keep the admin flag if it has already been granted by the
+				// extractor.
+				usr.Admin = usr.Admin || data.ElemInBothSlices(serviceOptions.AdminRoles, usr.RoleIDs)
 
 				if !usr.Admin {
 					// the tkd.common.v1.service_auth option may also be used to specify role names instead of IDs
@@ -235,7 +250,11 @@ func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver Ro
 				case commonv1.AuthRequirement_AUTH_REQ_UNSPECIFIED:
 					// nothing to do
 				default:
-					l.With("requirement", methodOptions.String()).Info("unhandeled authentication requirement")
+					// fail closed for requirements this version does not know
+					// about.
+					l.Error("unhandled authentication requirement, denying access", "requirement", methodOptions.Require.String())
+
+					return nil, connect.NewError(connect.CodePermissionDenied, fmt.Errorf("unsupported authentication requirement %s", methodOptions.Require))
 				}
 			}
 
@@ -249,28 +268,20 @@ func NewAuthAnnotationInterceptor(registry *protoregistry.Files, roleResolver Ro
 }
 
 func getMethodDesc(reg *protoregistry.Files, fqServiceName string, methodName string) (protoreflect.ServiceDescriptor, protoreflect.MethodDescriptor) {
-	serviceNameParts := strings.Split(fqServiceName, ".")
-	serviceName := serviceNameParts[len(serviceNameParts)-1]
+	desc, err := reg.FindDescriptorByName(protoreflect.FullName(fqServiceName))
+	if err != nil {
+		return nil, nil
+	}
 
-	var (
-		methodDesc  protoreflect.MethodDescriptor
-		serviceDesc protoreflect.ServiceDescriptor
-	)
+	serviceDesc, ok := desc.(protoreflect.ServiceDescriptor)
+	if !ok {
+		return nil, nil
+	}
 
-	reg.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
-		if strings.HasPrefix(fqServiceName, string(fd.FullName())) {
-			serviceDesc = fd.Services().ByName(protoreflect.Name(serviceName))
-			if serviceDesc != nil {
-
-				methodDesc = serviceDesc.Methods().ByName(protoreflect.Name(methodName))
-				if methodDesc != nil {
-					return false
-				}
-			}
-		}
-
-		return true
-	})
+	methodDesc := serviceDesc.Methods().ByName(protoreflect.Name(methodName))
+	if methodDesc == nil {
+		return nil, nil
+	}
 
 	return serviceDesc, methodDesc
 }
