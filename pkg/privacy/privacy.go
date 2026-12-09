@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/bufbuild/connect-go"
 	"github.com/tierklinik-dobersberg/apis/pkg/internal/timing"
@@ -32,7 +33,12 @@ func NewFilterInterceptor(resolver SubjectResolver) connect.UnaryInterceptorFunc
 					return err
 				}
 
-				if err := FilterAllowedFields(req.Any().(proto.Message), userID, roles); err != nil {
+				msg, ok := req.Any().(proto.Message)
+				if !ok {
+					return connect.NewError(connect.CodeInternal, fmt.Errorf("unexpected response type %T", req.Any()))
+				}
+
+				if err := FilterAllowedFields(msg, userID, roles); err != nil {
 					return connect.NewError(connect.CodeInternal, err)
 				}
 

@@ -17,22 +17,28 @@ func FilterAllowedFields(msg proto.Message, currentUser string, currentRoles []s
 }
 
 func filterAllowedFields(msg proto.Message, currentUser string, currentRoles []string, isAlreadyAllowed bool) error {
-	hasPermission, msgOpts := hasPermission(currentUser, currentRoles, msg)
+	var errs = new(multierror.Error)
+
+	msgOpts := readableACL(msg)
+
+	hasPermission, err := checkACL(msg, msgOpts, currentUser, currentRoles)
+	if err != nil {
+		// an invalid ACL definition denies access but is still reported.
+		errs.Errors = append(errs.Errors, err)
+	}
 
 	// if there is no constraint on the allowed user/roles
 	// we fall back to whether or not access has been allowed
 	// by a parent message.
-	if !hasPermission && msgOpts.OwnerFieldName == "" && len(msgOpts.AllowedRoles) == 0 {
+	if !hasPermission && err == nil && msgOpts.GetOwnerFieldName() == "" && len(msgOpts.GetAllowedRoles()) == 0 {
 		hasPermission = isAlreadyAllowed
 	}
 
 	if !hasPermission {
-		mask := fmutils.NestedMaskFromPaths(msgOpts.FieldMask.Paths)
-		mask.Filter(msg)
+		applyFieldMask(msg, msgOpts)
 	}
 
 	rtf := msg.ProtoReflect()
-	var errs = new(multierror.Error)
 
 	// recursively check sub-messages for PrivacyACL options and apply them as well.
 	rtf.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
@@ -68,40 +74,66 @@ func filterAllowedFields(msg proto.Message, currentUser string, currentRoles []s
 	return errs.ErrorOrNil()
 }
 
-func hasPermission(currentUser string, currentRoles []string, msg proto.Message) (bool, *commonv1.PrivacyACL) {
+// readableACL returns the PrivacyACL of msg or nil if msg does not have
+// one.
+func readableACL(msg proto.Message) *commonv1.PrivacyACL {
 	opts := msg.ProtoReflect().Descriptor().Options()
-	ext := proto.GetExtension(opts, commonv1.E_Readable)
+	if opts == nil {
+		return nil
+	}
 
-	msgOpts, ok := ext.(*commonv1.PrivacyACL)
-	if !ok || msgOpts == nil {
+	msgOpts, _ := proto.GetExtension(opts, commonv1.E_Readable).(*commonv1.PrivacyACL)
+
+	return msgOpts
+}
+
+// applyFieldMask removes all fields from msg that are not part of the
+// field mask of msgOpts. An ACL without field mask does not expose any
+// fields so the whole message is cleared.
+func applyFieldMask(msg proto.Message, msgOpts *commonv1.PrivacyACL) {
+	paths := msgOpts.GetFieldMask().GetPaths()
+	if len(paths) == 0 {
+		proto.Reset(msg)
+
+		return
+	}
+
+	fmutils.NestedMaskFromPaths(paths).Filter(msg)
+}
+
+// checkACL reports whether the current user is allowed to read all fields of
+// msg. A nil ACL always grants access.
+func checkACL(msg proto.Message, msgOpts *commonv1.PrivacyACL, currentUser string, currentRoles []string) (bool, error) {
+	if msgOpts == nil {
 		return true, nil
 	}
 
 	if msgOpts.OwnerFieldName != "" {
 		ownerValue, err := getValueFromPath(msg, strings.Split(msgOpts.OwnerFieldName, "."))
 		if err != nil {
-			panic(err)
+			return false, fmt.Errorf("%s: invalid owner_field_name %q: %w", msg.ProtoReflect().Descriptor().FullName(), msgOpts.OwnerFieldName, err)
 		}
 
-		if ownerValue.IsValid() && ownerValue.String() == currentUser {
-			return true, msgOpts
-		}
-	}
-
-	if len(msgOpts.AllowedRoles) > 0 {
-		for _, role := range msgOpts.AllowedRoles {
-			if slices.Contains(currentRoles, role) {
-				return true, msgOpts
-			}
+		if currentUser != "" && ownerValue.IsValid() && ownerValue.String() == currentUser {
+			return true, nil
 		}
 	}
 
-	return false, msgOpts
+	for _, role := range msgOpts.AllowedRoles {
+		if slices.Contains(currentRoles, role) {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func getValueFromPath(msg proto.Message, path []string) (protoreflect.Value, error) {
 	rtm := msg.ProtoReflect()
 	fieldDesc := rtm.Descriptor().Fields().ByName(protoreflect.Name(path[0]))
+	if fieldDesc == nil {
+		return protoreflect.Value{}, fmt.Errorf("unknown field %q", path[0])
+	}
 
 	val := rtm.Get(fieldDesc)
 
@@ -109,9 +141,9 @@ func getValueFromPath(msg proto.Message, path []string) (protoreflect.Value, err
 		return val, nil
 	}
 
-	if fieldDesc.Kind() == protoreflect.MessageKind {
+	if fieldDesc.Kind() == protoreflect.MessageKind && !fieldDesc.IsList() && !fieldDesc.IsMap() {
 		return getValueFromPath(val.Message().Interface(), path[1:])
 	}
 
-	return val, fmt.Errorf("unexpected protobuf field type %s, expected protoreflect.MessageKind", fieldDesc.Kind())
+	return protoreflect.Value{}, fmt.Errorf("field %q: unexpected protobuf field type %s, expected a singular message", path[0], fieldDesc.Kind())
 }

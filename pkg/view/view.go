@@ -6,7 +6,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Apply applies the field mask of view to msg. If view is nil or does not
+// contain any paths msg is not modified.
 func Apply(msg proto.Message, view *commonv1.View) {
+	if view == nil || len(view.GetFieldMask().GetPaths()) == 0 {
+		return
+	}
+
 	if view.Prune {
 		fmutils.Prune(msg, view.GetFieldMask().GetPaths())
 	} else {

@@ -63,6 +63,7 @@ func serveFileContents(file string, files http.FileSystem) http.HandlerFunc {
 
 			return
 		}
+		defer index.Close()
 
 		fi, err := index.Stat()
 		if err != nil {

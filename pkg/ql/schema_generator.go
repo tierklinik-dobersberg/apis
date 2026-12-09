@@ -28,6 +28,12 @@ func TagNameResolver(tagName string) FieldNameResolverFunc {
 			return ""
 		}
 
+		// nested fields must include the path of their parent so queries
+		// target the correct (e.g. bson) path.
+		if parent != "" {
+			return parent + "." + parts[0]
+		}
+
 		return parts[0]
 	}
 }
@@ -39,18 +45,17 @@ var (
 )
 
 func SchemaFromModel(model any, nameResolver FieldNameResolverFunc) (FieldList, error) {
-	val := reflect.ValueOf(model).Type()
-
-	switch val.Kind() {
-	case reflect.Ptr, reflect.Interface:
-		val = val.Elem()
+	if model == nil {
+		return nil, errors.New("expected a struct type but got nil")
 	}
+
+	val := derefType(reflect.TypeOf(model))
 
 	if val.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("expected a struct type but got %s", val.String())
 	}
 
-	spec, err := generateSchema("", val, nameResolver)
+	spec, err := generateSchema("", val, nameResolver, map[reflect.Type]bool{})
 	if err != nil {
 		return nil, err
 	}
@@ -58,19 +63,30 @@ func SchemaFromModel(model any, nameResolver FieldNameResolverFunc) (FieldList, 
 	return spec.Children.(FieldList), nil
 }
 
-func generateSchema(name string, val reflect.Type, nameResolver FieldNameResolverFunc) (*FieldSpec, error) {
-	switch val.Kind() {
-	case reflect.Ptr, reflect.Interface:
-		val = val.Elem()
+func derefType(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
 	}
+
+	return t
+}
+
+// generateSchema generates the FieldSpec for val. visiting contains all
+// struct types that are currently being generated and is used to stop
+// recursion for self-referencing types.
+func generateSchema(name string, val reflect.Type, nameResolver FieldNameResolverFunc, visiting map[reflect.Type]bool) (*FieldSpec, error) {
+	val = derefType(val)
 
 	spec := &FieldSpec{
 		Name:         name,
 		TypeResolver: getTypeResolver(val),
 	}
 
-	switch val.Kind() {
-	case reflect.Struct:
+	// time.Time is a leaf value and recursive types are not expanded again.
+	if val.Kind() == reflect.Struct && val != timeType && !visiting[val] {
+		visiting[val] = true
+		defer delete(visiting, val)
+
 		list := FieldList{}
 		for idx := 0; idx < val.NumField(); idx++ {
 			field := val.Field(idx)
@@ -91,7 +107,7 @@ func generateSchema(name string, val reflect.Type, nameResolver FieldNameResolve
 				continue
 			}
 
-			fieldSpec, err := generateSchema(fieldName, field.Type, nameResolver)
+			fieldSpec, err := generateSchema(fieldName, field.Type, nameResolver, visiting)
 			if err != nil {
 				return spec, err
 			}
