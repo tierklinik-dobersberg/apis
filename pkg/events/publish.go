@@ -14,6 +14,32 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
+var (
+	publishInitialBackoff = time.Second
+	publishMaxBackoff     = 30 * time.Second
+	publishMaxRetries     = 10
+)
+
+// isRetryable reports whether publishing should be retried after err.
+// Errors caused by the request itself (e.g. invalid arguments or missing
+// permissions) will not succeed on a retry.
+func isRetryable(err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodeUnavailable,
+		connect.CodeDeadlineExceeded,
+		connect.CodeResourceExhausted,
+		connect.CodeAborted,
+		connect.CodeInternal,
+		connect.CodeUnknown:
+		return true
+	}
+
+	return false
+}
+
+// PublishTo publishes msg using svc. Transient errors are retried with an
+// exponential backoff until ctx is cancelled or the maximum number of
+// retries is reached.
 func PublishTo(ctx context.Context, svc eventsv1connect.EventServiceClient, msg proto.Message, retained bool) error {
 	anyMsg, err := anypb.New(msg)
 	if err != nil {
@@ -26,7 +52,7 @@ func PublishTo(ctx context.Context, svc eventsv1connect.EventServiceClient, msg 
 	}
 
 	req := connect.NewRequest(evt)
-	wait := time.Second
+	wait := publishInitialBackoff
 	tries := 0
 
 	for {
@@ -35,7 +61,7 @@ func PublishTo(ctx context.Context, svc eventsv1connect.EventServiceClient, msg 
 			return nil
 		}
 
-		if tries > 10 {
+		if tries >= publishMaxRetries || !isRetryable(err) {
 			return err
 		}
 
@@ -45,7 +71,7 @@ func PublishTo(ctx context.Context, svc eventsv1connect.EventServiceClient, msg 
 
 		select {
 		case <-time.After(wait):
-			wait = wait * 2
+			wait = min(wait*2, publishMaxBackoff)
 			tries++
 
 		case <-ctx.Done():

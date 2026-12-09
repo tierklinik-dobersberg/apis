@@ -35,6 +35,7 @@ type Client struct {
 	newSubscription chan protoreflect.FullName
 	incoming        chan *eventsv1.Event
 	startupComplete chan struct{}
+	started         bool
 
 	wg            sync.WaitGroup
 	clientFactory ClientFactory
@@ -69,20 +70,30 @@ func NewClient(ep ClientFactory) *Client {
 	return cli
 }
 
+// Start connects to the event service and starts delivering events to
+// subscribers. It blocks until the first connection has been established or
+// ctx is cancelled.
 func (cli *Client) Start(ctx context.Context) error {
+	cli.lock.Lock()
 	ready := cli.startupComplete
+	if ready == nil || cli.started {
+		cli.lock.Unlock()
 
-	if ready == nil {
 		return errors.New("already started")
 	}
+	cli.started = true
+	cli.lock.Unlock()
 
 	cli.wg.Add(2)
 	go cli.receiveLoop(ctx)
 	go cli.handleMessages(ctx)
 
-	<-ready
-
-	return nil
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (cli *Client) SubscribeMessage(ctx context.Context, msg proto.Message) (<-chan *eventsv1.Event, error) {
@@ -98,7 +109,13 @@ func (cli *Client) Subscribe(ctx context.Context, typeUrl protoreflect.FullName)
 	cli.events[typeUrl] = append(cli.events[typeUrl], result)
 	cli.lock.Unlock()
 
-	cli.newSubscription <- typeUrl
+	// if the client is not yet connected the subscription is sent as soon
+	// as the connection is established.
+	select {
+	case cli.newSubscription <- typeUrl:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	return result, nil
 }
@@ -134,40 +151,76 @@ func (cli *Client) receiveLoop(ctx context.Context) {
 		eventsClient, err := cli.clientFactory(ctx)
 		if err != nil {
 			slog.Error("failed to get event serivice client", slog.Any("error", err.Error()))
-			time.Sleep(time.Second)
+
+			if !sleepCtx(ctx, reconnectDelay) {
+				return
+			}
 
 			continue
 		}
 
 		stream := eventsClient.Subscribe(ctx)
 
+		// the stream must be visible to handleMessages before Start returns.
+		cli.lock.Lock()
+		cli.eventsClient = stream
+		sub := maps.Keys(cli.events)
 		if cli.startupComplete != nil {
 			close(cli.startupComplete)
 			cli.startupComplete = nil
 		}
-
-		cli.lock.Lock()
-		cli.eventsClient = stream
-		sub := maps.Keys(cli.events)
 		cli.lock.Unlock()
 
 		for _, s := range sub {
-			cli.newSubscription <- s
+			select {
+			case cli.newSubscription <- s:
+			case <-ctx.Done():
+				return
+			}
 		}
+
+		// make sure a blocking Receive returns once ctx is cancelled. The
+		// HTTP/2 transport only notices the cancellation after the request
+		// body has been closed so close the request side first.
+		streamDone := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = stream.CloseRequest()
+				_ = stream.CloseResponse()
+			case <-streamDone:
+			}
+		}()
 
 		for {
 			msg, err := stream.Receive()
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
+				if !errors.Is(err, io.EOF) && ctx.Err() == nil {
 					slog.Error("receive side closed unexpectedly", slog.Any("error", err.Error()))
 				}
 				break
 			}
 
-			cli.incoming <- msg
+			select {
+			case cli.incoming <- msg:
+			case <-ctx.Done():
+				close(streamDone)
+				return
+			}
 		}
 
-		time.Sleep(time.Second)
+		close(streamDone)
+
+		cli.lock.Lock()
+		cli.eventsClient = nil
+		cli.lock.Unlock()
+
+		_ = stream.CloseRequest()
+		_ = stream.CloseResponse()
+
+		if !sleepCtx(ctx, reconnectDelay) {
+			return
+		}
 	}
 }
 
@@ -181,6 +234,12 @@ func (cli *Client) handleMessages(ctx context.Context) {
 			eventsCli := cli.eventsClient
 			cli.lock.Unlock()
 
+			if eventsCli == nil {
+				// not connected, all subscriptions are sent again once the
+				// connection is (re-)established.
+				continue
+			}
+
 			err := eventsCli.Send(&eventsv1.SubscribeRequest{
 				Kind: &eventsv1.SubscribeRequest_Subscribe{
 					Subscribe: string(sub),
@@ -192,8 +251,13 @@ func (cli *Client) handleMessages(ctx context.Context) {
 			}
 
 		case msg := <-cli.incoming:
+			if msg.GetEvent() == nil {
+				slog.Warn("received event without payload")
 
-			typeUrl := trimTypeUrl(msg.Event.TypeUrl)
+				continue
+			}
+
+			typeUrl := trimTypeUrl(msg.GetEvent().GetTypeUrl())
 
 			cli.lock.Lock()
 			subscribers := cli.events[typeUrl]
@@ -204,12 +268,33 @@ func (cli *Client) handleMessages(ctx context.Context) {
 			}
 
 			for _, ch := range subscribers {
-				ch <- proto.Clone(msg).(*eventsv1.Event)
+				select {
+				case ch <- proto.Clone(msg).(*eventsv1.Event):
+				case <-ctx.Done():
+					return
+				}
 			}
 
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// reconnectDelay is the time to wait before reconnecting to the event
+// service.
+var reconnectDelay = time.Second
+
+// sleepCtx waits for d and reports false if ctx has been cancelled before.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
