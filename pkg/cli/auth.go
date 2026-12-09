@@ -83,18 +83,27 @@ func (root *Root) refreshToken() error {
 	req.Header().Add("Cookie", root.tokens.RefreshCookie)
 
 	res, err := root.Auth().RefreshToken(root.Context(), req)
-	if err == nil {
-		root.tokens.AccessToken = res.Msg.GetAccessToken().GetToken()
-
-		if err := root.writeTokenFile(); err != nil {
-			return err
-		}
-
-	} else {
+	if err != nil {
 		return fmt.Errorf("failed to refresh: %w", err)
 	}
 
-	return nil
+	token := res.Msg.GetAccessToken().GetToken()
+	if token == "" {
+		return fmt.Errorf("failed to refresh: response did not contain an access token")
+	}
+
+	root.tokens.AccessToken = token
+
+	// the server might rotate the refresh token so update it if a new one
+	// has been sent.
+	dummy := &http.Request{Header: http.Header{
+		"Cookie": res.Header()["Set-Cookie"],
+	}}
+	if refreshCookie, err := dummy.Cookie("cis_idm_refresh"); err == nil {
+		root.tokens.RefreshCookie = refreshCookie.String()
+	}
+
+	return root.writeTokenFile()
 }
 
 func (root *Root) writeTokenFile() error {

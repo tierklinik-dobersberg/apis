@@ -24,11 +24,11 @@ func (root *Root) ResolveUserIds(ctx context.Context, idOrNames []string) ([]str
 	}
 
 	idByName := data.IndexSlice(allUsers.Msg.Users, func(u *idmv1.Profile) string {
-		return u.User.Username
+		return u.GetUser().GetUsername()
 	})
 
 	userIds := data.IndexSlice(allUsers.Msg.Users, func(u *idmv1.Profile) string {
-		return u.User.Id
+		return u.GetUser().GetId()
 	})
 
 	resultMap := make(map[string]struct{}, len(idOrNames))

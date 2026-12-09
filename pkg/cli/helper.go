@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/bufbuild/connect-go"
-	"github.com/sirupsen/logrus"
 	idmv1 "github.com/tierklinik-dobersberg/apis/gen/go/tkd/idm/v1"
 )
 
@@ -51,11 +50,11 @@ func (root *Root) MustResolveRoleIds(roleIdOrNames []string) []string {
 	for idx, r := range roleIdOrNames {
 		role, err := root.ResolveRole(r)
 		if err != nil {
-			logrus.Fatalf("failed to resolve role %q: %s", r, err)
+			root.fatal("failed to resolve role", "role", r, "error", err)
 		}
 
 		if role == nil {
-			logrus.Fatalf("failed to resolve role %q: role not found", r)
+			root.fatal("failed to resolve role: role not found", "role", r)
 		}
 
 		result[idx] = role.Id
@@ -75,7 +74,7 @@ func (root *Root) ResolveUser(userNameOrId string) (*idmv1.User, error) {
 
 	var cerr *connect.Error
 	if err == nil {
-		return user.Msg.Profile.User, nil
+		return userFromResponse(user.Msg)
 	}
 
 	if !errors.As(err, &cerr) || cerr.Code() != connect.CodeNotFound {
@@ -89,7 +88,7 @@ func (root *Root) ResolveUser(userNameOrId string) (*idmv1.User, error) {
 	}))
 
 	if err == nil {
-		return user.Msg.Profile.User, nil
+		return userFromResponse(user.Msg)
 	}
 
 	if errors.As(err, &cerr) && cerr.Code() == connect.CodeNotFound {
@@ -102,11 +101,11 @@ func (root *Root) ResolveUser(userNameOrId string) (*idmv1.User, error) {
 func (root *Root) MustResolveUserToId(userNameOrId string) string {
 	user, err := root.ResolveUser(userNameOrId)
 	if err != nil {
-		logrus.Fatal(fmt.Errorf("failed to resolve user %q: %s", userNameOrId, err.Error()))
+		root.fatal("failed to resolve user", "user", userNameOrId, "error", err)
 	}
 
 	if user == nil {
-		logrus.Fatal(fmt.Errorf("user not found %q", userNameOrId))
+		root.fatal("user not found", "user", userNameOrId)
 	}
 
 	return user.Id
@@ -121,4 +120,13 @@ func (root *Root) MustResolveUserIds(userNamesOrIds []string) []string {
 	}
 
 	return result
+}
+
+func userFromResponse(res *idmv1.GetUserResponse) (*idmv1.User, error) {
+	u := res.GetProfile().GetUser()
+	if u == nil {
+		return nil, fmt.Errorf("invalid response: missing user profile")
+	}
+
+	return u, nil
 }

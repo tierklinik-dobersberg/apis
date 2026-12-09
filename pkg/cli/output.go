@@ -9,7 +9,6 @@ import (
 	"text/template"
 
 	"github.com/ghodss/yaml"
-	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -23,7 +22,7 @@ func (root *Root) defaultPrintFunc(res any) {
 
 			content, err := os.ReadFile(path)
 			if err != nil {
-				logrus.Fatalf("failed to read format from file %s: %q", path, err)
+				root.fatal("failed to read format from file", "path", path, "error", err)
 			}
 
 			fm = string(content)
@@ -31,11 +30,11 @@ func (root *Root) defaultPrintFunc(res any) {
 
 		tmp, err := template.New("").Parse(fm)
 		if err != nil {
-			logrus.Fatalf("failed to parse --format template: %s", err)
+			root.fatal("failed to parse --format template", "error", err)
 		}
 
 		if err := tmp.Execute(os.Stdout, res); err != nil {
-			logrus.Fatalf("failed to execute --format template: %s", err)
+			root.fatal("failed to execute --format template", "error", err)
 		}
 
 		return
@@ -53,7 +52,7 @@ func (root *Root) defaultPrintFunc(res any) {
 
 		buf, err = opts.Marshal(msg)
 		if err != nil {
-			logrus.Fatal(err.Error())
+			root.fatal("failed to marshal protobuf message", "error", err)
 		}
 	} else {
 		var b = new(bytes.Buffer)
@@ -62,7 +61,7 @@ func (root *Root) defaultPrintFunc(res any) {
 		enc.SetIndent("", "  ")
 
 		if err := enc.Encode(res); err != nil {
-			logrus.Fatal(err)
+			root.fatal("failed to encode JSON", "error", err)
 		}
 
 		buf = b.Bytes()
@@ -74,13 +73,13 @@ func (root *Root) defaultPrintFunc(res any) {
 		var err error
 		blob, err = yaml.JSONToYAML(buf)
 		if err != nil {
-			logrus.Fatal(err)
+			root.fatal("failed to convert JSON to YAML", "error", err)
 		}
 	} else {
 		blob = buf
 	}
 
 	if _, err := io.Copy(os.Stdout, bytes.NewReader(blob)); err != nil {
-		logrus.Fatal(err)
+		root.fatal("failed to write output", "error", err)
 	}
 }

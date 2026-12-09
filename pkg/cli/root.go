@@ -5,16 +5,18 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/bufbuild/connect-go"
 	"github.com/ghodss/yaml"
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	idmv1 "github.com/tierklinik-dobersberg/apis/gen/go/tkd/idm/v1"
 	"github.com/tierklinik-dobersberg/apis/pkg/h2utils"
@@ -59,6 +61,10 @@ type Root struct {
 
 	activeConfig string
 
+	logger       *slog.Logger
+	logLevel     slog.LevelVar
+	envTokenOnce sync.Once
+
 	HttpClient connect.HTTPClient `json:"-"`
 	Print      OutputFunc         `json:"-"`
 	Transport  http.RoundTripper  `json:"-"`
@@ -71,8 +77,15 @@ func (root *Root) Config() *Config {
 	}
 
 	c, ok := root.Configurations[cfg]
-	if !ok {
-		return &Config{}
+	if !ok || c == nil {
+		// store the configuration so modifications (e.g. from command line
+		// flags) are visible to later calls.
+		if root.Configurations == nil {
+			root.Configurations = make(map[string]*Config)
+		}
+
+		c = &Config{}
+		root.Configurations[cfg] = c
 	}
 
 	return c
@@ -91,35 +104,44 @@ func (root *Root) RoundTrip(req *http.Request) (*http.Response, error) {
 	token := root.tokens.AccessToken
 
 	if envToken := os.Getenv("CIS_ACCESS_TOKEN"); envToken != "" {
-		logrus.Infof("using access token from environment variable CIS_ACCESS_TOKEN")
+		root.envTokenOnce.Do(func() {
+			root.Logger().Debug("using access token from environment variable CIS_ACCESS_TOKEN")
+		})
 		token = envToken
 	}
 
+	// a RoundTripper must not modify the original request.
+	req = req.Clone(req.Context())
 	if token != "" {
-		req.Header.Add("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	if root.Debug() {
-		if root.Verbose() {
-			blob, _ := httputil.DumpRequestOut(req, true)
+	transport := root.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+
+	debug := root.Debug()
+	verbose := debug && root.Verbose()
+
+	if verbose {
+		blob, _ := httputil.DumpRequestOut(req, true)
+		_, _ = os.Stderr.Write(blob)
+	} else if debug {
+		root.Logger().Debug("[http] request", "method", req.Method, "url", req.URL.String())
+	}
+
+	res, err := transport.RoundTrip(req)
+
+	if debug {
+		switch {
+		case err != nil:
+			root.Logger().Debug("[http] request failed", "method", req.Method, "url", req.URL.String(), "error", err)
+		case verbose:
+			blob, _ := httputil.DumpResponse(res, true)
 			_, _ = os.Stderr.Write(blob)
-		} else {
-			logrus.Debugf("[http] %s %q", req.Method, req.URL.String())
-		}
-	}
-
-	res, err := root.Transport.RoundTrip(req)
-
-	if root.Debug() {
-		if err != nil {
-			logrus.Debugf("[http] %s %q -> error: %s", req.Method, req.URL.String(), err)
-		} else {
-			if root.Verbose() {
-				blob, _ := httputil.DumpResponse(res, true)
-				_, _ = os.Stderr.Write(blob)
-			} else {
-				logrus.Debugf("[http] %s %q -> status: %d", req.Method, req.URL.String(), res.StatusCode)
-			}
+		default:
+			root.Logger().Debug("[http] response", "method", req.Method, "url", req.URL.String(), "status", res.StatusCode)
 		}
 	}
 
@@ -147,20 +169,24 @@ func New(name string) *Root {
 		ConfigurationDirectory: configDir,
 	}
 
+	// commands built on top of Root may use the default slog logger so make
+	// it respect the --debug flag as well.
+	slog.SetDefault(root.Logger())
+
 	// try to read the configuration file
 	configFile := filepath.Join(configDir, "config.yml")
 	configFileContent, err := os.ReadFile(configFile)
 	if err == nil {
 		configFileContent, err = yaml.YAMLToJSON(configFileContent)
 		if err != nil {
-			logrus.Fatalf("failed to read YAML configuration: %s", err)
+			root.fatal("failed to read YAML configuration", "path", configFile, "error", err)
 		}
 
 		if err := json.Unmarshal(configFileContent, &root.Configurations); err != nil {
-			logrus.Fatalf("failed to parse configuration: %s", err)
+			root.fatal("failed to parse configuration", "path", configFile, "error", err)
 		}
 	} else if !os.IsNotExist(err) {
-		logrus.Fatalf("failed to open configuration file: %s", err)
+		root.fatal("failed to open configuration file", "path", configFile, "error", err)
 	}
 
 	root.Print = root.defaultPrintFunc
@@ -200,24 +226,27 @@ func New(name string) *Root {
 			}
 
 			if cfg.Debug {
-				logrus.SetLevel(logrus.DebugLevel)
+				root.logLevel.Set(slog.LevelDebug)
+			} else {
+				root.logLevel.Set(slog.LevelInfo)
 			}
 
 			dirStat, err := os.Stat(configDir)
-			if err != nil {
-				if os.IsNotExist(err) {
-					os.MkdirAll(configDir, 0700)
-				} else {
-					logrus.Fatal(err)
+			switch {
+			case os.IsNotExist(err):
+				if err := os.MkdirAll(configDir, 0700); err != nil {
+					return fmt.Errorf("failed to create configuration directory %q: %w", configDir, err)
 				}
-			} else if !dirStat.IsDir() {
-				logrus.Fatalf("expected %q to be a directory but found a file", configDir)
-			}
 
-			// Parse the token path
-			if err == nil {
-				if err := root.readTokenFile(); err != nil {
-					logrus.Warnf("failed to read token file: %s", err)
+			case err != nil:
+				return fmt.Errorf("failed to access configuration directory %q: %w", configDir, err)
+
+			case !dirStat.IsDir():
+				return fmt.Errorf("expected %q to be a directory but found a file", configDir)
+
+			default:
+				if err := root.readTokenFile(); err != nil && !errors.Is(err, os.ErrNotExist) {
+					root.Logger().Warn("failed to read token file", "error", err)
 				}
 			}
 
@@ -240,7 +269,7 @@ func New(name string) *Root {
 			}
 
 			if cfg.InsecureSkipVerify {
-				logrus.Warn("TLS certificate validation is disabled")
+				root.Logger().Warn("TLS certificate validation is disabled")
 			}
 
 			root.HttpClient = &http.Client{
@@ -253,10 +282,12 @@ func New(name string) *Root {
 					var cerr *connect.Error
 					if errors.As(err, &cerr) && cerr.Code() == connect.CodeUnauthenticated {
 						if err := root.refreshToken(); err != nil {
-							logrus.Warnf("failed to refresh access token: %s", err)
+							root.Logger().Warn("access token expired and refreshing failed", "error", err)
 						} else {
-							logrus.Warnf("access token expired but refreshing failed because no refresh token is available")
+							root.Logger().Debug("access token expired and has been refreshed successfully")
 						}
+					} else {
+						root.Logger().Warn("failed to introspect access token", "error", err)
 					}
 				}
 			}
