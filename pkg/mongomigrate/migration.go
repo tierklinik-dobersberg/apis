@@ -134,7 +134,18 @@ func (m *Migrator) Run(ctx context.Context) error {
 	}
 	defer session.EndSession(ctx)
 
+	type applied struct {
+		database string
+		from, to int
+	}
+
+	var migrated []applied
+
 	_, err = session.WithTransaction(ctx, func(ctx mongo.SessionContext) (interface{}, error) {
+		// WithTransaction may retry the callback so reset the list of applied
+		// migrations for each attempt.
+		migrated = migrated[:0]
+
 		col := m.migrationDatabase.Collection(m.verCol)
 
 		for database, migrations := range m.migrations {
@@ -164,16 +175,23 @@ func (m *Migrator) Run(ctx context.Context) error {
 			// get a database client for the database we are going to migrate.
 			db := session.Client().Database(database)
 
+			startVersion := last.Version
+
 			// find and apply missing migrations
 			for _, mi := range migrations {
 				if last.Version < mi.Version {
 					if err := mi.Up.Run(ctx, db); err != nil {
-						return nil, fmt.Errorf("failed to run migration to version %d: %w", mi.Version, err)
-					} else {
-						slog.Info("successfully migrated database", "database", database, "pervious-version", last.Version, "next-version", mi.Version)
-						last.Version = mi.Version
+						return nil, fmt.Errorf("failed to run migration of database %q to version %d: %w", database, mi.Version, err)
 					}
+
+					migrated = append(migrated, applied{database: database, from: last.Version, to: mi.Version})
+					last.Version = mi.Version
 				}
+			}
+
+			// nothing to do for this database
+			if last.Version == startVersion {
+				continue
 			}
 
 			// finnally, create a new database record
@@ -188,6 +206,14 @@ func (m *Migrator) Run(ctx context.Context) error {
 
 		return nil, nil
 	})
+	if err != nil {
+		return err
+	}
 
-	return err
+	// only report migrations after the transaction has been committed.
+	for _, a := range migrated {
+		slog.InfoContext(ctx, "successfully migrated database", "database", a.database, "previous-version", a.from, "next-version", a.to)
+	}
+
+	return nil
 }
