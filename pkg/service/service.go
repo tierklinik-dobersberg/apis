@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"buf.build/go/protovalidate"
 	"github.com/bufbuild/connect-go"
@@ -39,8 +41,8 @@ type Instance[Config any, Database any] struct {
 
 	Mux Mux
 
-	publicServer *http.Server
-	adminServer  *http.Server
+	publicServer *server.Server
+	adminServer  *server.Server
 	ctx          context.Context
 }
 
@@ -168,16 +170,30 @@ func Configure[Database any, Config ServiceConfig[Database]](
 	return instance, nil
 }
 
+// Run registers the service at the service catalog and serves the public and
+// admin servers until the process receives SIGTERM or SIGINT. Afterwards the
+// service is deregistered from the catalog and the servers are shut down
+// gracefully.
 func (i *Instance[Config, Database]) Run() error {
+	ctx, stop := signal.NotifyContext(i.ctx, syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
 	// register the service at the catalog
-	if err := discovery.Register(i.Context(), i.Catalog, &discovery.ServiceInstance{
+	registration, err := discovery.Register(ctx, i.Catalog, &discovery.ServiceInstance{
 		Name:    string(i.Name),
 		Address: i.adminServer.Addr,
-	}); err != nil {
-		return fmt.Errorf("failed to rgister at service catalog: %w", err)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to register at service catalog: %w", err)
 	}
 
-	return server.Serve(i.ctx, i.publicServer, i.adminServer)
+	return server.ServeWithOptions(ctx, server.ServeOptions{
+		BeforeShutdown: func(ctx context.Context) {
+			if err := registration.Deregister(ctx); err != nil {
+				i.Logger.Error("failed to deregister from service catalog", "error", err)
+			}
+		},
+	}, i.publicServer, i.adminServer)
 }
 
 func (i *Instance[Config, Database]) setupOptions() {
